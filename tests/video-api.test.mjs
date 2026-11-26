@@ -39,6 +39,13 @@ test('routes MiniMax-H3 through the /v1/videos resource endpoint', () => {
   assert.equal(getVideoSubmitPath('minimax_h3'), '/v1/videos')
 })
 
+test('routes capability-driven models through video resource endpoints', () => {
+  const model = 'wan3-720'
+  assert.equal(getVideoSubmitPath(model, true), '/v1/videos')
+  assert.equal(getVideoTaskPath(model, 'task/a', true), '/v1/videos/task%2Fa')
+  assert.equal(getVideoContentPath(model, 'task/a', true), '/v1/videos/task%2Fa/content')
+})
+
 test('validates Grok durations, aspect ratios, and resolutions from the current contract', () => {
   for (const seconds of [1, 5, 8, 15]) assert.equal(isValidGrokVideoDuration(seconds), true)
   assert.equal(isValidGrokVideoDuration('10'), true)

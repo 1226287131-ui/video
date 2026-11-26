@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Copy,
   Film,
@@ -60,7 +60,7 @@ import {
   parseGenerationCount,
   runWithConcurrency,
 } from './taskWorkflow'
-import { buildMiniMaxH3SubmitPayload, buildVideoSubmitPayload, buildVideoV2SubmitPayload, buildVideoV3SubmitPayload } from './videoPayload'
+import { buildCapabilityVideoSubmitPayload, buildMiniMaxH3SubmitPayload, buildVideoSubmitPayload, buildVideoV2SubmitPayload, buildVideoV3SubmitPayload } from './videoPayload'
 import { parseCreatedVideoTask } from './videoResponse'
 import {
   createGrokVideoFormData,
@@ -135,11 +135,26 @@ import {
   mergeImportedPrompt,
 } from './promptFileImport'
 import { getReplacementModelId } from './modelSelection'
+import {
+  EMPTY_MODEL_CAPABILITY_CATALOG,
+  capabilityModeSupported,
+  findModelCapability,
+  getCapabilityDurationBounds,
+  getCapabilityDurationOptions,
+  getCapabilityMediaLimits,
+  getCapabilityRatios,
+  getCapabilityResolutions,
+  isCapabilityDurationAllowed,
+  isGenericCapabilityVideoModel,
+  resolveModelCapability,
+  type ModelCapabilityCatalog,
+  type ModelCapabilityMode,
+} from './modelCapabilities'
 
 type VideoDuration = number
 type VideoRatio = 'auto' | '21:9' | '16:9' | '9:16' | '1:1' | '4:3' | '3:4' | '2:3' | '3:2'
 type VideoQuality = 'sd' | 'hd'
-type VideoResolution = '480p' | '720p' | '1080p'
+type VideoResolution = string
 type VideoSize = MiniMaxH3VideoSize
 type VideoMode = 'text' | 'image'
 type ImageInputMode = 'single' | 'multiple'
@@ -176,6 +191,7 @@ type TaskRecord = {
   id: string
   task_id: string
   task_status_path?: string
+  task_content_path?: string
   object: 'video'
   model: string
   status: TaskStatus | string
@@ -245,6 +261,10 @@ type FormState = {
 
 function getTaskStatusPath(task: Pick<TaskRecord, 'model' | 'task_id' | 'task_status_path'>) {
   return task.task_status_path || getVideoTaskPath(task.model, task.task_id)
+}
+
+function getTaskContentPath(task: Pick<TaskRecord, 'model' | 'task_id' | 'task_content_path'>) {
+  return task.task_content_path || getVideoContentPath(task.model, task.task_id)
 }
 
 type ModelInfo = {
@@ -512,6 +532,8 @@ function UploadTokenAdmin() {
   const [newUploadToken, setNewUploadToken] = useState('')
   const [passwordVisible, setPasswordVisible] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
+  const [modelCapabilityCatalog, setModelCapabilityCatalog] = useState<ModelCapabilityCatalog>(EMPTY_MODEL_CAPABILITY_CATALOG)
+  const [refreshingModelCapabilities, setRefreshingModelCapabilities] = useState(false)
 
   async function uploadAdminRequest(path: string, init: RequestInit = {}) {
     const headers = new Headers(init.headers)
@@ -537,12 +559,38 @@ function UploadTokenAdmin() {
       setUploadTokens(tokens)
       setAuthenticated(true)
       setUploadAdminNotice(`验证成功，已读取 ${tokens.length} 个 Token`)
+      try {
+        const response = await fetch('/api/model-capabilities')
+        const catalog = await response.json().catch(() => ({}))
+        if (response.ok && Array.isArray(catalog.data)) setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
+      } catch {
+        // The public model-capability endpoint can be temporarily unavailable independently of token management.
+      }
     } catch (error: any) {
       setAuthenticated(false)
       setUploadTokens([])
       setUploadAdminError(error?.message || '无法读取 Token 列表')
     } finally {
       setUploadAdminLoading(false)
+    }
+  }
+
+  async function refreshModelCapabilities() {
+    if (!authenticated || !uploadAdminPassword.trim()) {
+      setUploadAdminError('请先验证管理员密码')
+      return
+    }
+    setRefreshingModelCapabilities(true)
+    setUploadAdminError('')
+    setUploadAdminNotice('')
+    try {
+      const catalog = await uploadAdminRequest('/api/upload-admin/model-capabilities/refresh', { method: 'POST' })
+      setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
+      setUploadAdminNotice(`模型能力已刷新，共更新 ${Number(catalog.count) || 0} 个模型`)
+    } catch (error: any) {
+      setUploadAdminError(error?.message || '模型能力刷新失败，缓存未更改')
+    } finally {
+      setRefreshingModelCapabilities(false)
     }
   }
 
@@ -669,6 +717,7 @@ function UploadTokenAdmin() {
         {uploadAdminNotice && <p className="upload-admin-notice upload-admin-feedback" role="status">{uploadAdminNotice}</p>}
 
         {authenticated && (
+          <>
           <section className="upload-admin-workspace" aria-labelledby="upload-admin-workspace-title">
             <div className="upload-admin-section-head">
               <div>
@@ -715,6 +764,28 @@ function UploadTokenAdmin() {
               </div>
             ) : <p className="upload-admin-empty">尚未创建下游 Token。</p>}
           </section>
+          <section className="upload-token-panel" aria-labelledby="model-capabilities-title">
+            <div className="upload-admin-section-head">
+              <div>
+                <h2 id="model-capabilities-title">模型能力</h2>
+                <p>
+                  {modelCapabilityCatalog.data.length > 0
+                    ? `已缓存 ${modelCapabilityCatalog.data.length} 个模型，最近刷新 ${modelCapabilityCatalog.refreshed_at ? new Date(modelCapabilityCatalog.refreshed_at).toLocaleString() : '时间未知'}`
+                    : '尚未缓存模型能力。刷新后，生成页会按文档显示新模型参数。'}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => void refreshModelCapabilities()}
+                disabled={uploadAdminLoading || refreshingModelCapabilities}
+              >
+                {refreshingModelCapabilities ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
+                刷新模型能力
+              </button>
+            </div>
+          </section>
+          </>
         )}
       </section>
     </main>
@@ -725,6 +796,7 @@ function VideoStudioApp() {
   const [form, setForm] = useState<FormState>(initialForm)
   const [apiKey, setApiKey] = useState('')
   const [models, setModels] = useState<ModelInfo[]>([])
+  const [modelCapabilityCatalog, setModelCapabilityCatalog] = useState<ModelCapabilityCatalog>(EMPTY_MODEL_CAPABILITY_CATALOG)
   const [loadingModels, setLoadingModels] = useState(false)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [history, setHistory] = useState<TaskRecord[]>([])
@@ -784,8 +856,19 @@ function VideoStudioApp() {
   const grokModelSelected = isGrokImagineVideoModel(form.model)
   const videoV3ModelSelected = isVideoV3Model(form.model)
   const videoV2ModelSelected = isVideoV2Model(form.model)
+  const selectedCapability = findModelCapability(modelCapabilityCatalog, form.model)
+  const genericCapabilityModelSelected = isGenericCapabilityVideoModel(form.model, selectedCapability)
+  const capabilityMode: ModelCapabilityMode = mode === 'text'
+    ? 'text_to_video'
+    : uploadedVideos.length > 0
+      ? 'video_reference'
+      : 'image_reference'
+  const resolvedCapability = useMemo(
+    () => resolveModelCapability(selectedCapability, capabilityMode, form.resolution),
+    [selectedCapability, capabilityMode, form.resolution],
+  )
   const videoV2SpecialPriceModelSelected = isVideoV2SpecialPriceModel(form.model)
-  const videoResourceModelSelected = videoV2ModelSelected || videoV3ModelSelected
+  const videoResourceModelSelected = videoV2ModelSelected || videoV3ModelSelected || genericCapabilityModelSelected
   const miniMaxAspectRatio = isValidMiniMaxH3AspectRatio(form.ratio)
     ? form.ratio
     : MINIMAX_H3_DEFAULT_ASPECT_RATIO
@@ -793,11 +876,24 @@ function VideoStudioApp() {
   const miniMaxSuperResolutionSelected = miniMaxModelSelected && isMiniMaxH3SuperResolutionSize(form.size)
   const mediaResourceModelSelected = videoResourceModelSelected || miniMaxModelSelected
   const grokUsesMultipleReferences = grokModelSelected && mode === 'image' && uniqueUploadedAssetsById(grokReferenceImages).length > 1
+  const fallbackMediaLimits = videoV3ModelSelected
+    ? getVideoV3MediaLimitsForModel(form.model)
+    : videoV2ModelSelected
+      ? getVideoV2MediaLimitsForModel(form.model)
+      : VIDEO_V2_MEDIA_LIMITS
+  const documentedMediaLimits = selectedCapability
+    ? getCapabilityMediaLimits(resolvedCapability, fallbackMediaLimits)
+    : fallbackMediaLimits
   const videoV2MediaLimits = miniMaxModelSelected
     ? { images: MINIMAX_H3_MAX_IMAGES, audios: MINIMAX_H3_MAX_AUDIOS, videos: MINIMAX_H3_MAX_VIDEOS }
-    : videoV3ModelSelected ? getVideoV3MediaLimitsForModel(form.model)
-      : videoV2ModelSelected ? getVideoV2MediaLimitsForModel(form.model)
-        : VIDEO_V2_MEDIA_LIMITS
+    : selectedCapability
+      ? {
+          ...documentedMediaLimits,
+          images: capabilityModeSupported(resolvedCapability, 'image_reference') ? documentedMediaLimits.images : 0,
+          videos: capabilityModeSupported(resolvedCapability, 'video_reference') ? documentedMediaLimits.videos : 0,
+          audios: capabilityModeSupported(resolvedCapability, 'video_reference') ? documentedMediaLimits.audios : 0,
+        }
+      : fallbackMediaLimits
   const videoV2ImageSizeLimit = getVideoV2ImageSizeLimit(form.model)
   const getVideoV2MediaLimit = (kind: V2MediaKind) => (
     kind === 'image'
@@ -839,6 +935,7 @@ function VideoStudioApp() {
   }
   const playbackTaskId = task?.task_id || ''
   const playbackTaskModel = task?.model || ''
+  const playbackTaskContentPath = task ? getTaskContentPath(task) : ''
   const playbackTaskStatus = String(task?.status || '').toLowerCase()
   const playbackTaskResultUrl = task?.result_url || ''
   selectedTaskRef.current = task
@@ -969,6 +1066,57 @@ function VideoStudioApp() {
     apiKeyRef.current = apiKey
   }, [apiKey])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetch('/api/model-capabilities', { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const catalog = await response.json()
+        if (Array.isArray(catalog?.data)) setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
+      })
+      .catch((error) => {
+        if (error?.name !== 'AbortError') console.warn('读取模型能力缓存失败:', error)
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    if (!selectedCapability || miniMaxModelSelected || grokModelSelected) return
+    const durationBounds = getCapabilityDurationBounds(resolvedCapability, { min: 1, max: 30 })
+    const durationOptions = getCapabilityDurationOptions(resolvedCapability)
+    const ratios = getCapabilityRatios(resolvedCapability, ratioPresets)
+    const resolutions = getCapabilityResolutions(resolvedCapability, [])
+    setForm((current) => {
+      const durationIsAllowed = isCapabilityDurationAllowed(current.duration, resolvedCapability, durationBounds)
+      const documentedDefaultDuration = resolvedCapability?.duration.default_seconds
+      const defaultDurationIsAllowed = isCapabilityDurationAllowed(documentedDefaultDuration, resolvedCapability, durationBounds)
+      const duration = durationIsAllowed
+        ? current.duration
+        : defaultDurationIsAllowed && Number.isInteger(documentedDefaultDuration)
+          ? Number(documentedDefaultDuration)
+          : durationOptions?.[0] ?? durationBounds.min
+      const preferredRatio = resolvedCapability?.default_ratio
+      const ratio = ratios.includes(current.ratio)
+        ? current.ratio
+        : preferredRatio && ratios.includes(preferredRatio)
+          ? preferredRatio
+          : ratios[0] || current.ratio
+      const resolution = resolutions.length === 0 || resolutions.includes(current.resolution)
+        ? current.resolution
+        : resolvedCapability?.default_resolution && resolutions.includes(resolvedCapability.default_resolution)
+          ? resolvedCapability.default_resolution
+          : resolutions[0]
+      if (duration === current.duration && ratio === current.ratio && resolution === current.resolution) return current
+      return { ...current, duration, ratio: ratio as VideoRatio, resolution }
+    })
+  }, [form.model, miniMaxModelSelected, grokModelSelected, resolvedCapability, selectedCapability])
+
+  useEffect(() => {
+    if (!resolvedCapability) return
+    if (mode === 'text' && !capabilityModeSupported(resolvedCapability, 'text_to_video')) setMode('image')
+    if (mode === 'image' && !capabilityModeSupported(resolvedCapability, 'image_reference') && !capabilityModeSupported(resolvedCapability, 'video_reference')) setMode('text')
+  }, [mode, resolvedCapability])
+
   useEffect(() => () => clearAllPolling(), [])
 
   useEffect(() => {
@@ -990,7 +1138,7 @@ function VideoStudioApp() {
   useEffect(() => {
     const controller = new AbortController()
     let objectUrl = ''
-    const contentPath = getVideoContentPath(playbackTaskModel, playbackTaskId)
+    const contentPath = playbackTaskContentPath
     const canLoad = Boolean(
       contentPath &&
       !playbackTaskResultUrl &&
@@ -1029,7 +1177,7 @@ function VideoStudioApp() {
       controller.abort()
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [apiKey, playbackTaskId, playbackTaskModel, playbackTaskResultUrl, playbackTaskStatus])
+  }, [apiKey, playbackTaskContentPath, playbackTaskId, playbackTaskModel, playbackTaskResultUrl, playbackTaskStatus])
 
   useEffect(() => {
     const dialog = detailDialogRef.current
@@ -1048,20 +1196,38 @@ function VideoStudioApp() {
 
   const currentStatus = task?.status ?? 'draft'
   const currentLabel = statusLabel[currentStatus] ?? String(currentStatus)
-  const selectedTaskUsesProtectedContent = Boolean(task && getVideoContentPath(task.model, task.task_id) && !task.result_url)
+  const selectedTaskUsesProtectedContent = Boolean(task && getTaskContentPath(task) && !task.result_url)
   const resultHref = selectedTaskUsesProtectedContent ? grokVideoObjectUrl : resolveVideoHref(task?.result_url)
-  const visibleDurationPresets = videoV3ModelSelected
+  const capabilityDurationOptions = selectedCapability ? getCapabilityDurationOptions(resolvedCapability) : undefined
+  const capabilityDurationBounds = getCapabilityDurationBounds(resolvedCapability, {
+    min: videoV3ModelSelected ? getVideoV3MinDurationForModel(form.model) : videoV2ModelSelected ? VIDEO_V2_MIN_DURATION : 1,
+    max: videoV3ModelSelected ? getVideoV3MaxDurationForModel(form.model, 'legacy') : videoV2ModelSelected ? VIDEO_V2_MAX_DURATION : 30,
+  })
+  const capabilityRatios = selectedCapability
+    ? getCapabilityRatios(resolvedCapability, videoV3ModelSelected ? videoV3RatioPresets : videoV2ModelSelected ? videoV2RatioPresets : ratioPresets)
+    : undefined
+  const listedCapabilityResolutions = selectedCapability
+    ? getCapabilityResolutions(resolvedCapability, videoV3ModelSelected ? [getVideoV3DefaultResolution(form.model, 'legacy')] : videoV2ModelSelected ? videoResolutionPresets : [])
+    : []
+  const capabilityResolutions = listedCapabilityResolutions.length > 0
+    ? listedCapabilityResolutions
+    : resolvedCapability?.default_resolution
+      ? [resolvedCapability.default_resolution]
+      : []
+  const visibleDurationPresets = capabilityDurationOptions ?? (videoV3ModelSelected
     ? getVideoV3DurationOptionsForModel(form.model) ?? videoV3DurationPresets
     : grokModelSelected
     ? grokDurationPresets
-    : durationPresets
+    : durationPresets)
   const visibleRatioPresets = videoV3ModelSelected
-    ? videoV3RatioPresets
+    ? capabilityRatios ?? videoV3RatioPresets
     : grokModelSelected
     ? grokRatioPresets
     : videoV2ModelSelected
-      ? videoV2RatioPresets
-      : ratioPresets
+      ? capabilityRatios ?? videoV2RatioPresets
+      : genericCapabilityModelSelected
+        ? capabilityRatios ?? ratioPresets
+        : ratioPresets
   const visibleGrokResolutionPresets = grokUsesMultipleReferences
     ? GROK_MULTI_REFERENCE_VIDEO_RESOLUTIONS
     : videoResolutionPresets
@@ -1069,7 +1235,9 @@ function VideoStudioApp() {
     ? MAX_GROK_REFERENCE_IMAGES
     : miniMaxModelSelected
       ? MAX_MINIMAX_IMAGES
-      : MAX_REFERENCE_IMAGES
+      : videoResourceModelSelected
+        ? videoV2MediaLimits.images
+        : MAX_REFERENCE_IMAGES
   // Grok requires native multipart image files. Keep its selection isolated so files
   // uploaded for another model cannot silently become extra input_reference fields.
   const currentUploadedImages = grokModelSelected ? uniqueUploadedAssetsById(grokReferenceImages) : uploadedImages
@@ -1120,7 +1288,7 @@ function VideoStudioApp() {
     : orderedHistory
   const isHistoryTaskDownloadable = (item: TaskRecord) => Boolean(
     String(item.status).toLowerCase() === 'succeeded' && (
-      item.result_url || getVideoContentPath(item.model, item.task_id)
+      item.result_url || getTaskContentPath(item)
     ),
   )
   const historyPageCount = Math.max(1, Math.ceil(filteredHistory.length / HISTORY_PAGE_SIZE))
@@ -1212,6 +1380,35 @@ function VideoStudioApp() {
       return
     }
 
+    const nextCapability = findModelCapability(modelCapabilityCatalog, nextModel)
+    if (isGenericCapabilityVideoModel(nextModel, nextCapability)) {
+      const modelCapability = resolveModelCapability(nextCapability, 'text_to_video', nextCapability?.default_resolution)
+      const bounds = getCapabilityDurationBounds(modelCapability, { min: 1, max: 30 })
+      const durationOptions = getCapabilityDurationOptions(modelCapability)
+      const ratios = getCapabilityRatios(modelCapability, ratioPresets)
+      const resolutions = getCapabilityResolutions(modelCapability, [])
+      const documentedDefaultDuration = modelCapability?.duration.default_seconds
+      const defaultDuration = isCapabilityDurationAllowed(documentedDefaultDuration, modelCapability, bounds) && Number.isInteger(documentedDefaultDuration)
+        ? Number(documentedDefaultDuration)
+        : durationOptions?.[0] ?? bounds.min
+      const preferredRatio = modelCapability?.default_ratio
+      const preferredResolution = modelCapability?.default_resolution
+      setForm((current) => ({
+        ...current,
+        model: nextModel,
+        duration: defaultDuration,
+        ratio: (preferredRatio && ratios.includes(preferredRatio) ? preferredRatio : ratios[0] || '16:9') as VideoRatio,
+        resolution: preferredResolution && resolutions.includes(preferredResolution) ? preferredResolution : resolutions[0] || current.resolution,
+        quality: 'hd',
+        generateAudio: true,
+      }))
+      setImageInputMode('multiple')
+      setImageSourceMode('upload')
+      setMode(capabilityModeSupported(modelCapability, 'text_to_video') ? 'text' : 'image')
+      setMessage(`${nextModel} 已读取文档能力，提交参数会按模型支持的时长、画幅、分辨率和素材数量校验`)
+      return
+    }
+
     if (!isGrokImagineVideoModel(nextModel)) {
       const nextModelUsesVideoV2 = isVideoV2Model(nextModel)
       setForm((current) => ({
@@ -1256,7 +1453,7 @@ function VideoStudioApp() {
     setImageInputMode('multiple')
     setImageSourceMode('upload')
     setMessage('Grok Imagine 1.5 支持文生和最多 7 张参考图生视频：请在当前模型下上传参考图，文件会按上传顺序以重复 input_reference 字段提交；支持 1 到 15 秒、7 种画幅与 480p/720p/1080p')
-  }, [])
+  }, [modelCapabilityCatalog])
 
   // The native select visually falls back to its first option when its controlled
   // value disappears. Synchronize React state before paint so the configuration
@@ -1507,7 +1704,7 @@ function VideoStudioApp() {
 
   async function refreshTaskResult(item: TaskRecord, key: string) {
     try {
-      const protectedContentTask = Boolean(getVideoContentPath(item.model, item.task_id))
+      const protectedContentTask = Boolean(getTaskContentPath(item))
       const response = await fetch(`${API_BASE_URL}${getTaskStatusPath(item)}`, {
         headers: { Authorization: `Bearer ${key}` },
       })
@@ -1595,7 +1792,7 @@ function VideoStudioApp() {
   }
 
   async function downloadTaskVideo(item: TaskRecord) {
-    const authenticatedContentPath = !item.result_url ? getVideoContentPath(item.model, item.task_id) : ''
+    const authenticatedContentPath = !item.result_url ? getTaskContentPath(item) : ''
     const downloadHref = authenticatedContentPath ? `${API_BASE_URL}${authenticatedContentPath}` : resolveVideoHref(item.result_url)
     if (!downloadHref) return false
     const filename = `video-${item.task_id || Date.now()}.mp4`
@@ -2264,7 +2461,7 @@ function VideoStudioApp() {
     const poll = async () => {
       poller.timeoutId = null
       try {
-        const protectedContentTask = Boolean(getVideoContentPath(pollingTask.model, taskId))
+        const protectedContentTask = Boolean(getTaskContentPath(pollingTask))
         const res = await fetch(`${API_BASE_URL}${getTaskStatusPath(pollingTask)}`, {
           headers: apiKeyRef.current ? { Authorization: `Bearer ${apiKeyRef.current}` } : {},
         })
@@ -2451,7 +2648,9 @@ function VideoStudioApp() {
     const selectedModelUsesMiniMax = isMiniMaxH3VideoModel(form.model)
     const selectedModelUsesVideoV3 = isVideoV3Model(form.model)
     const selectedModelUsesVideoV2 = isVideoV2Model(form.model)
-    const selectedModelUsesVideoResource = selectedModelUsesVideoV2 || selectedModelUsesVideoV3
+    const submissionCapability = findModelCapability(modelCapabilityCatalog, form.model)
+    const selectedModelUsesGenericCapability = isGenericCapabilityVideoModel(form.model, submissionCapability)
+    const selectedModelUsesVideoResource = selectedModelUsesVideoV2 || selectedModelUsesVideoV3 || selectedModelUsesGenericCapability
     const selectedModelUsesGrok = isGrokImagineVideoModel(form.model)
     if (!rawPrompt && (selectedModelUsesVideoResource || selectedModelUsesGrok || selectedModelUsesMiniMax || !legacyReferenceInputPresent)) {
       setMessage('请先输入镜头描述')
@@ -2482,15 +2681,33 @@ function VideoStudioApp() {
     const useMiniMaxApi = selectedModelUsesMiniMax
     const useVideoV3Api = isVideoV3Model(formSnapshot.model)
     const useVideoV2Api = isVideoV2Model(formSnapshot.model)
-    const useVideoResourceApi = useVideoV3Api || useVideoV2Api
-    const videoV2SubmissionLimits = useVideoV3Api
+    const submissionMode = mode
+    const submissionCapabilityMode: ModelCapabilityMode = submissionMode === 'text'
+      ? 'text_to_video'
+      : uploadedVideos.length > 0
+        ? 'video_reference'
+        : 'image_reference'
+    const resolvedSubmissionCapability = resolveModelCapability(
+      submissionCapability,
+      submissionCapabilityMode,
+      formSnapshot.resolution,
+    )
+    const useCapabilityApi = isGenericCapabilityVideoModel(formSnapshot.model, submissionCapability)
+    const useVideoResourceApi = useVideoV3Api || useVideoV2Api || useCapabilityApi
+    const capabilityFallbackLimits = useVideoV3Api
       ? getVideoV3MediaLimitsForModel(formSnapshot.model)
       : useVideoV2Api
         ? getVideoV2MediaLimitsForModel(formSnapshot.model)
         : VIDEO_V2_MEDIA_LIMITS
-    const submissionMode = mode
+    const videoV2SubmissionLimits = submissionCapability
+      ? getCapabilityMediaLimits(resolvedSubmissionCapability, capabilityFallbackLimits)
+      : capabilityFallbackLimits
     const submissionInputMode = imageInputMode
     const submissionImageSourceMode = imageSourceMode
+    if (submissionCapability && !capabilityModeSupported(resolvedSubmissionCapability, submissionCapabilityMode)) {
+      setMessage(`${formSnapshot.model} 不支持当前生成模式`)
+      return
+    }
     if (useVideoResourceApi && submissionMode === 'image') {
       const overLimit = uploadedImages.length > videoV2SubmissionLimits.images ||
         uploadedVideos.length > videoV2SubmissionLimits.videos ||
@@ -2612,26 +2829,50 @@ function VideoStudioApp() {
       }
     }
 
+    if (submissionCapability) {
+      if (!isCapabilityDurationAllowed(formSnapshot.duration, resolvedSubmissionCapability, { min: 1, max: 30 })) {
+        setMessage(`${formSnapshot.model} 的时长不符合文档能力要求`)
+        setShowSettings(true)
+        return
+      }
+      const supportedRatios = getCapabilityRatios(resolvedSubmissionCapability, [])
+      if (supportedRatios.length > 0 && !supportedRatios.includes(formSnapshot.ratio)) {
+        setMessage(`${formSnapshot.model} 不支持 ${formSnapshot.ratio} 画幅`)
+        setShowSettings(true)
+        return
+      }
+      const supportedResolutions = getCapabilityResolutions(resolvedSubmissionCapability, [])
+      if (supportedResolutions.length > 0 && !supportedResolutions.includes(formSnapshot.resolution)) {
+        setMessage(`${formSnapshot.model} 不支持 ${formSnapshot.resolution} 分辨率`)
+        setShowSettings(true)
+        return
+      }
+      if (resolvedSubmissionCapability?.supported === false) {
+        setMessage(`${formSnapshot.model} 当前在能力文档中标记为不可用`)
+        return
+      }
+    }
+
     if (useVideoV3Api) {
       const v3Protocol: VideoV3Protocol = 'legacy'
-      if (!isValidVideoV3DurationForModel(formSnapshot.duration, formSnapshot.model, v3Protocol)) {
+      if (!submissionCapability && !isValidVideoV3DurationForModel(formSnapshot.duration, formSnapshot.model, v3Protocol)) {
         setMessage(`${formSnapshot.model} 的时长必须是 ${getVideoV3DurationConstraintForModel(formSnapshot.model, v3Protocol)}`)
         setShowSettings(true)
         return
       }
-      if (!videoV3RatioPresets.includes(formSnapshot.ratio)) {
+      if (!submissionCapability && !videoV3RatioPresets.includes(formSnapshot.ratio)) {
         setMessage('原 video-v3 协议不支持该画幅')
         setShowSettings(true)
         return
       }
     }
 
-    if (useVideoV2Api && !isValidVideoV2Duration(formSnapshot.duration)) {
+    if (useVideoV2Api && !submissionCapability && !isValidVideoV2Duration(formSnapshot.duration)) {
       setMessage(`${formSnapshot.model} 的时长必须是 ${VIDEO_V2_MIN_DURATION} 到 ${VIDEO_V2_MAX_DURATION} 秒之间的整数`)
       setShowSettings(true)
       return
     }
-    if (useVideoV2Api && !isValidVideoV2ResolutionForModel(formSnapshot.resolution, formSnapshot.model)) {
+    if (useVideoV2Api && !submissionCapability && !isValidVideoV2ResolutionForModel(formSnapshot.resolution, formSnapshot.model)) {
       setMessage(`${formSnapshot.model} 的分辨率固定为 ${getVideoV2DefaultResolution(formSnapshot.model)}`)
       setShowSettings(true)
       return
@@ -2752,6 +2993,18 @@ function VideoStudioApp() {
             referenceVideos: referenceVideoUrls,
             referenceAudios: referenceAudioUrls,
           })
+      : useCapabilityApi
+        ? buildCapabilityVideoSubmitPayload({
+            model: formSnapshot.model,
+            prompt: submittedPrompt,
+            duration: formSnapshot.duration,
+            ratio: formSnapshot.ratio,
+            ratioField: resolvedSubmissionCapability?.ratio_field,
+            resolution: capabilityResolutions.length > 0 ? formSnapshot.resolution : undefined,
+            images: referenceUrls,
+            videos: referenceVideoUrls,
+            audios: referenceAudioUrls,
+          })
       : useVideoV3Api
         ? buildVideoV3SubmitPayload({
             model: formSnapshot.model,
@@ -2763,7 +3016,8 @@ function VideoStudioApp() {
             audios: referenceAudioUrls,
             generateAudio: true,
             protocol: 'legacy',
-            resolution: getVideoV3DefaultResolution(formSnapshot.model, 'legacy'),
+            resolution: formSnapshot.resolution || getVideoV3DefaultResolution(formSnapshot.model, 'legacy'),
+            capability: submissionCapability,
           })
       : useVideoV2Api
         ? buildVideoV2SubmitPayload({
@@ -2776,6 +3030,7 @@ function VideoStudioApp() {
             duration: formSnapshot.duration,
             resolution: formSnapshot.resolution,
             generateAudio: formSnapshot.generateAudio,
+            capability: submissionCapability,
           })
         : buildVideoSubmitPayload(
           formSnapshot,
@@ -2821,7 +3076,7 @@ function VideoStudioApp() {
             requestBody = JSON.stringify(plan.payload)
           }
 
-          res = await fetch(`${API_BASE_URL}${getVideoSubmitPath(formSnapshot.model)}`, {
+          res = await fetch(`${API_BASE_URL}${getVideoSubmitPath(formSnapshot.model, useCapabilityApi)}`, {
             method: 'POST',
             headers,
             body: requestBody,
@@ -2878,7 +3133,8 @@ function VideoStudioApp() {
         const newTask: TaskRecord = {
           id: createdTask.id,
           task_id: taskId,
-          task_status_path: createdTask.statusPath,
+          task_status_path: createdTask.statusPath || (useCapabilityApi ? getVideoTaskPath(formSnapshot.model, taskId, true) : undefined),
+          task_content_path: useCapabilityApi ? getVideoContentPath(formSnapshot.model, taskId, true) : undefined,
           object: 'video',
           model: formSnapshot.model,
           status: resultUrl ? 'succeeded' : initialStatus,
@@ -2889,8 +3145,8 @@ function VideoStudioApp() {
           ratio: formSnapshot.ratio,
           aspect_ratio: submittedMiniMaxAspectRatio,
           quality: formSnapshot.quality,
-          resolution: useGrokApi ? formSnapshot.resolution : useVideoV3Api ? getVideoV3DefaultResolution(formSnapshot.model, 'legacy') : useVideoV2Api ? formSnapshot.resolution : undefined,
-          generate_audio: useVideoResourceApi ? formSnapshot.generateAudio : undefined,
+          resolution: useGrokApi || useVideoV3Api || useVideoV2Api || useCapabilityApi ? formSnapshot.resolution : undefined,
+          generate_audio: useVideoV2Api || useVideoV3Api ? formSnapshot.generateAudio : undefined,
           size: useMiniMaxApi ? formSnapshot.size : undefined,
           workflow_id: useMiniMaxApi ? resolvedMiniMaxWorkflowId : undefined,
           video_v3_size: undefined,
@@ -3150,7 +3406,7 @@ function VideoStudioApp() {
                   className={`segmented-item ${mode === 'text' ? 'is-active' : ''}`}
                   aria-pressed={mode === 'text'}
                   onClick={() => changeVideoMode('text')}
-                  disabled={referenceControlsLocked}
+                  disabled={referenceControlsLocked || Boolean(resolvedCapability && !capabilityModeSupported(resolvedCapability, 'text_to_video'))}
                 >
                   <Terminal size={14} /> 文生视频
                 </button>
@@ -3159,7 +3415,7 @@ function VideoStudioApp() {
                   className={`segmented-item ${mode === 'image' ? 'is-active' : ''}`}
                   aria-pressed={mode === 'image'}
                   onClick={() => changeVideoMode('image')}
-                  disabled={referenceControlsLocked}
+                  disabled={referenceControlsLocked || Boolean(resolvedCapability && !capabilityModeSupported(resolvedCapability, 'image_reference') && !capabilityModeSupported(resolvedCapability, 'video_reference'))}
                 >
                   <ImageIcon size={14} /> {mediaResourceModelSelected ? '参考素材' : '图生视频'}
                 </button>
@@ -3272,7 +3528,9 @@ function VideoStudioApp() {
                   <span className="badge">{videoV2MediaLimits.images} 图 · {videoV2MediaLimits.videos} 视频 · {videoV2MediaLimits.audios} 音频</span>
                 </div>
                 <div className="video-v2-media-grid">
-                  {(['image', 'video', 'audio'] as V2MediaKind[]).map(renderVideoV2MediaSection)}
+                  {(['image', 'video', 'audio'] as V2MediaKind[])
+                    .filter((kind) => getVideoV2MediaLimit(kind) > 0)
+                    .map(renderVideoV2MediaSection)}
                 </div>
                 <div className="field-hint">
                   {miniMaxModelSelected
@@ -3570,6 +3828,28 @@ function VideoStudioApp() {
                         ))}
                       </div>
                     </div>
+                  ) : selectedCapability && capabilityDurationOptions && capabilityDurationOptions.length <= 8 ? (
+                    <div className="segmented" role="group" aria-label={`${form.model} 时长`}>
+                      {capabilityDurationOptions.map((val) => (
+                        <button
+                          type="button"
+                          key={val}
+                          className={`segmented-item ${form.duration === val ? 'is-active' : ''}`}
+                          onClick={() => updateField('duration', val)}
+                        >
+                          {val}秒
+                        </button>
+                      ))}
+                    </div>
+                  ) : selectedCapability && capabilityDurationOptions ? (
+                    <select
+                      className="minimax-select"
+                      aria-label={`${form.model} 渲染时长`}
+                      value={form.duration}
+                      onChange={(event) => updateField('duration', Number(event.target.value))}
+                    >
+                      {capabilityDurationOptions.map((val) => <option key={val} value={val}>{val} 秒</option>)}
+                    </select>
                   ) : isVideoV3MusePerSecondModel(form.model) ? (
                     <div className="segmented" role="group" aria-label={`${form.model} 时长`}>
                       {visibleDurationPresets.map((val) => (
@@ -3583,12 +3863,12 @@ function VideoStudioApp() {
                         </button>
                       ))}
                     </div>
-                  ) : videoV3ModelSelected || videoV2ModelSelected ? (
+                  ) : videoV3ModelSelected || videoV2ModelSelected || genericCapabilityModelSelected ? (
                     <label className="video-v3-number-control">
                       <input
                         type="number"
-                        min={videoV3ModelSelected ? getVideoV3MinDurationForModel(form.model) : VIDEO_V2_MIN_DURATION}
-                        max={videoV3ModelSelected ? getVideoV3MaxDurationForModel(form.model, 'legacy') : VIDEO_V2_MAX_DURATION}
+                        min={selectedCapability ? capabilityDurationBounds.min : videoV3ModelSelected ? getVideoV3MinDurationForModel(form.model) : VIDEO_V2_MIN_DURATION}
+                        max={selectedCapability ? capabilityDurationBounds.max : videoV3ModelSelected ? getVideoV3MaxDurationForModel(form.model, 'legacy') : VIDEO_V2_MAX_DURATION}
                         step="1"
                         inputMode="numeric"
                         value={form.duration}
@@ -3598,7 +3878,7 @@ function VideoStudioApp() {
                         }}
                         aria-label={`${form.model} 渲染时长`}
                       />
-                      <span>秒（{videoV3ModelSelected ? getVideoV3MinDurationForModel(form.model) : VIDEO_V2_MIN_DURATION}-{videoV3ModelSelected ? getVideoV3MaxDurationForModel(form.model, 'legacy') : VIDEO_V2_MAX_DURATION}）</span>
+                      <span>秒（{selectedCapability ? capabilityDurationBounds.min : videoV3ModelSelected ? getVideoV3MinDurationForModel(form.model) : VIDEO_V2_MIN_DURATION}-{selectedCapability ? capabilityDurationBounds.max : videoV3ModelSelected ? getVideoV3MaxDurationForModel(form.model, 'legacy') : VIDEO_V2_MAX_DURATION}）</span>
                     </label>
                   ) : (
                     <div className="segmented">
@@ -3625,7 +3905,7 @@ function VideoStudioApp() {
                           type="button"
                           key={val}
                           className={`segmented-item ${form.ratio === val ? 'is-active' : ''}`}
-                          onClick={() => updateField('ratio', val)}
+                          onClick={() => updateField('ratio', val as VideoRatio)}
                         >
                           {val}
                         </button>
@@ -3680,13 +3960,54 @@ function VideoStudioApp() {
                       系统会根据是否上传参考图以及是否选择 2K/4K，自动匹配合适的生成流程。
                     </span>
                   </>
-                ) : videoV3ModelSelected ? (
+                ) : selectedCapability && !grokModelSelected ? (
                   <>
-                    <div className="options-group">
-                      <span className="options-group-label"><Settings2 size={14} /> 输出清晰度</span>
-                      <span className="badge">固定 {getVideoV3DefaultResolution(form.model, 'legacy')}</span>
-                    </div>
+                    {capabilityResolutions.length > 0 && (
+                      <div className="options-group">
+                        <span className="options-group-label"><Settings2 size={14} /> 输出清晰度</span>
+                        {capabilityResolutions.length === 1 ? (
+                          <span className="badge">固定 {capabilityResolutions[0]}</span>
+                        ) : (
+                        <div className="segmented">
+                          {capabilityResolutions.map((val) => (
+                            <button
+                              type="button"
+                              key={val}
+                              className={`segmented-item ${form.resolution === val ? 'is-active' : ''}`}
+                              onClick={() => updateField('resolution', val)}
+                            >
+                              {val}
+                            </button>
+                          ))}
+                        </div>
+                        )}
+                      </div>
+                    )}
+                    {videoV2ModelSelected && <div className="options-group">
+                      <span className="options-group-label"><Settings2 size={14} /> 生成音频</span>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={`segmented-item ${form.generateAudio ? 'is-active' : ''}`}
+                          onClick={() => updateField('generateAudio', true)}
+                        >
+                          开启
+                        </button>
+                        <button
+                          type="button"
+                          className={`segmented-item ${!form.generateAudio ? 'is-active' : ''}`}
+                          onClick={() => updateField('generateAudio', false)}
+                        >
+                          关闭
+                        </button>
+                      </div>
+                    </div>}
                   </>
+                ) : videoV3ModelSelected ? (
+                  <div className="options-group">
+                    <span className="options-group-label"><Settings2 size={14} /> 输出清晰度</span>
+                    <span className="badge">固定 {getVideoV3DefaultResolution(form.model, 'legacy')}</span>
+                  </div>
                 ) : videoV2ModelSelected ? (
                   <>
                     <div className="options-group">

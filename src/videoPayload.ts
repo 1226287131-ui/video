@@ -25,14 +25,22 @@ import {
   isValidVideoV3RatioForProtocol,
   isValidVideoV3ResolutionForModel,
   getVideoV3DefaultResolution,
+  getVideoV3MinDurationForModel,
+  getVideoV3MaxDurationForModel,
   getVideoV3MediaLimitsForModel,
   isVideoV3Fixed480pModel,
   isVideoV3Fixed1080pModel,
   isVideoV3Model,
   type VideoV3Protocol,
-  type VideoV3Resolution,
-  type VideoV3Ratio,
 } from './videoV3.ts'
+import {
+  getCapabilityMediaLimits,
+  getCapabilityDurationBounds,
+  getCapabilityRatios,
+  getCapabilityResolutions,
+  isCapabilityDurationAllowed,
+  type ModelCapability,
+} from './modelCapabilities.ts'
 
 export type VideoPayloadForm = {
   model: string
@@ -52,8 +60,21 @@ export type VideoV2SubmitPayloadInput = {
   audios: readonly string[]
   aspectRatio: string
   duration: number
-  resolution: '480p' | '720p' | '1080p'
+  resolution: string
   generateAudio: boolean
+  capability?: ModelCapability
+}
+
+export type CapabilityVideoSubmitPayloadInput = {
+  model: string
+  prompt: string
+  duration: number
+  ratio: string
+  ratioField?: string | null
+  resolution?: string
+  images: readonly string[]
+  videos: readonly string[]
+  audios: readonly string[]
 }
 
 export type MiniMaxH3SubmitPayloadInput = {
@@ -114,20 +135,21 @@ export type VideoV3SubmitPayloadInput = {
   generateAudio: boolean
   /** Original SD2.5 wire contract, or the QY top-level media contract. */
   protocol?: VideoV3Protocol
-  resolution?: VideoV3Resolution
+  resolution?: string
   size?: string
   startFrameUrl?: string
   endFrameUrl?: string
   seed?: number | ''
   bypassFaceCheck?: boolean
   gridStrength?: number | ''
+  capability?: ModelCapability
 }
 
 type VideoV3PayloadBase = {
   model: string
   duration: number
-  ratio: VideoV3Ratio
-  resolution: VideoV3Resolution
+  ratio: string
+  resolution: string
   generate_audio: boolean
   size?: string
   start_frame_url?: string
@@ -229,18 +251,26 @@ export function buildVideoV3SubmitPayload(input: VideoV3SubmitPayloadInput) {
   if (!input.prompt.trim()) throw new Error('Prompt 不能为空')
   const protocol = input.protocol ?? 'legacy'
   if (protocol !== 'legacy' && protocol !== 'qy') throw new Error('video-v3 的协议类型无效')
-  if (!isValidVideoV3DurationForModel(input.duration, input.model, protocol)) {
+  const durationIsValid = input.capability
+    ? isCapabilityDurationAllowed(input.duration, input.capability, getCapabilityDurationBounds(input.capability, {
+        min: getVideoV3MinDurationForModel(input.model),
+        max: getVideoV3MaxDurationForModel(input.model, protocol),
+      }))
+    : isValidVideoV3DurationForModel(input.duration, input.model, protocol)
+  if (!durationIsValid) {
     throw new Error(protocol === 'qy'
       ? 'QY 协议的 duration 必须是 4 到 29 之间的整数'
       : `${input.model} 的 duration 必须是 ${getVideoV3DurationConstraintForModel(input.model, protocol)}`)
   }
-  if (!isValidVideoV3RatioForProtocol(input.ratio, protocol)) {
+  const supportedRatios = input.capability ? getCapabilityRatios(input.capability, []) : []
+  if (!(supportedRatios.length > 0 ? supportedRatios.includes(input.ratio) : isValidVideoV3RatioForProtocol(input.ratio, protocol))) {
     throw new Error(protocol === 'qy' ? 'QY 协议不支持该画幅' : 'video-v3 不支持该画幅')
   }
   if (typeof input.generateAudio !== 'boolean') throw new Error('video-v3 的 generate_audio 必须是布尔值')
 
-  const resolution = input.resolution ?? getVideoV3DefaultResolution(input.model, protocol)
-  if (!isValidVideoV3ResolutionForModel(resolution, input.model, protocol)) {
+  const capabilityResolutions = input.capability ? getCapabilityResolutions(input.capability, []) : []
+  const resolution = input.resolution ?? input.capability?.default_resolution ?? capabilityResolutions[0] ?? getVideoV3DefaultResolution(input.model, protocol)
+  if (!(capabilityResolutions.length > 0 ? capabilityResolutions.includes(resolution) : isValidVideoV3ResolutionForModel(resolution, input.model, protocol))) {
     throw new Error(isVideoV3Fixed1080pModel(input.model)
       ? `${input.model} 的 resolution 固定为 1080p`
       : protocol === 'qy'
@@ -271,7 +301,9 @@ export function buildVideoV3SubmitPayload(input: VideoV3SubmitPayloadInput) {
   const startFrameUrl = normalizeOptionalUrl(input.startFrameUrl, 'start_frame_url')
   const endFrameUrl = normalizeOptionalUrl(input.endFrameUrl, 'end_frame_url')
 
-  const mediaLimits = getVideoV3MediaLimitsForModel(input.model)
+  const mediaLimits = input.capability
+    ? getCapabilityMediaLimits(input.capability, getVideoV3MediaLimitsForModel(input.model))
+    : getVideoV3MediaLimitsForModel(input.model)
   const images = normalizeUrls(input.images, '图片参考', mediaLimits.images)
   const videos = normalizeUrls(input.videos, '视频参考', mediaLimits.videos)
   const audios = normalizeUrls(input.audios, '音频参考', mediaLimits.audios)
@@ -492,13 +524,20 @@ export function buildVideoV2SubmitPayload(input: VideoV2SubmitPayloadInput) {
   if (!isVideoV2Model(input.model)) {
     throw new Error('video-v2 视频表单只能用于 video-v2 或 video-v2-fast')
   }
-  if (!isValidVideoV2Duration(input.duration)) {
+  if (!(input.capability
+    ? isCapabilityDurationAllowed(input.duration, input.capability, { min: 5, max: 15 })
+    : isValidVideoV2Duration(input.duration))) {
     throw new Error('video-v2 系列的 duration 必须是 5 到 15 之间的整数')
   }
-  if (!isValidVideoV2ResolutionForModel(input.resolution, input.model)) {
+  const capabilityResolutions = input.capability ? getCapabilityResolutions(input.capability, []) : []
+  if (!(capabilityResolutions.length > 0
+    ? capabilityResolutions.includes(input.resolution)
+    : isValidVideoV2ResolutionForModel(input.resolution, input.model))) {
     throw new Error(`${input.model} 的 resolution 固定为 ${input.model.toLowerCase().includes('720p') ? '720p' : '480p'}`)
   }
-  const mediaLimits = getVideoV2MediaLimitsForModel(input.model)
+  const mediaLimits = input.capability
+    ? getCapabilityMediaLimits(input.capability, getVideoV2MediaLimitsForModel(input.model))
+    : getVideoV2MediaLimitsForModel(input.model)
   if (input.images.length > mediaLimits.images) {
     throw new Error(`${input.model} 最多支持 ${mediaLimits.images} 张参考图`)
   }
@@ -523,6 +562,28 @@ export function buildVideoV2SubmitPayload(input: VideoV2SubmitPayloadInput) {
     resolution: input.resolution,
     generate_audio: input.generateAudio,
   }
+}
+
+/** Build the common JSON resource payload for models described by the capabilities API. */
+export function buildCapabilityVideoSubmitPayload(input: CapabilityVideoSubmitPayloadInput) {
+  if (!input.model.trim()) throw new Error('模型名称不能为空')
+  if (!input.prompt.trim()) throw new Error('Prompt 不能为空')
+  if (!Number.isInteger(input.duration) || input.duration < 0) throw new Error('渲染时长必须是非负整数')
+  const ratioField = input.ratioField || 'ratio'
+  if (ratioField !== 'ratio' && ratioField !== 'aspect_ratio') {
+    throw new Error(`能力文档中的画幅字段 ${ratioField} 暂不支持自动提交`)
+  }
+  const payload: Record<string, unknown> = {
+    model: input.model.trim(),
+    prompt: input.prompt,
+    duration: input.duration,
+    [ratioField]: input.ratio,
+    images: [...input.images],
+    videos: [...input.videos],
+    audios: [...input.audios],
+  }
+  if (input.resolution) payload.resolution = input.resolution
+  return payload
 }
 
 export function buildVideoSubmitPayload(

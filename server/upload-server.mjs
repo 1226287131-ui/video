@@ -6,6 +6,7 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import Busboy from 'busboy'
+import { fetchModelCapabilities } from './model-capabilities.mjs'
 
 const PORT = Number(process.env.UPLOAD_PORT || 8787)
 const HOST = process.env.UPLOAD_HOST || '127.0.0.1'
@@ -25,8 +26,10 @@ const adminLockoutMs = Math.max(1_000, Number(process.env.UPLOAD_ADMIN_LOCKOUT_M
 const adminFailureTrackerLimit = Math.max(100, Number(process.env.UPLOAD_ADMIN_FAILURE_TRACKER_LIMIT || 10_000) || 10_000)
 const requireExternalToken = String(process.env.UPLOAD_REQUIRE_TOKEN || 'true').toLowerCase() !== 'false'
 const tokenFile = path.resolve(process.env.UPLOAD_TOKEN_FILE || path.join(uploadDir, 'upload-tokens.json'))
+const modelCapabilitiesFile = path.resolve(process.env.MODEL_CAPABILITIES_FILE || path.join(uploadDir, 'model-capabilities.json'))
 const corsOrigin = String(process.env.UPLOAD_CORS_ORIGIN || '')
 let tokenStore = { tokens: [] }
+let modelCapabilityStore = { schema_version: null, refreshed_at: null, source: 'https://docs.kkone.vip/api/models', data: [] }
 const adminFailuresByIp = new Map()
 
 const uploadPolicies = {
@@ -112,6 +115,21 @@ async function saveTokenStore() {
   const temporary = `${tokenFile}.tmp`
   await fs.promises.writeFile(temporary, JSON.stringify(tokenStore, null, 2), { mode: 0o600 })
   await fs.promises.rename(temporary, tokenFile)
+}
+
+async function loadModelCapabilities() {
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(modelCapabilitiesFile, 'utf8'))
+    if (parsed && Array.isArray(parsed.data)) modelCapabilityStore = parsed
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn(`[model-capabilities] cache unavailable: ${error.message}`)
+  }
+}
+
+async function saveModelCapabilities(nextStore) {
+  const temporary = `${modelCapabilitiesFile}.tmp`
+  await fs.promises.writeFile(temporary, JSON.stringify(nextStore, null, 2), { mode: 0o640 })
+  await fs.promises.rename(temporary, modelCapabilitiesFile)
 }
 
 function hashToken(value) {
@@ -461,6 +479,24 @@ async function handleTokenRevoke(req, res, id) {
   return json(res, 200, { item: tokenSummary(token) })
 }
 
+async function handleModelCapabilityRefresh(req, res) {
+  if (!requireAdmin(req, res)) return
+  try {
+    const nextStore = await fetchModelCapabilities()
+    await saveModelCapabilities(nextStore)
+    modelCapabilityStore = nextStore
+    return json(res, 200, {
+      refreshed_at: nextStore.refreshed_at,
+      schema_version: nextStore.schema_version,
+      count: nextStore.data.length,
+      data: nextStore.data,
+    })
+  } catch (error) {
+    console.warn(`[model-capabilities] refresh failed: ${error.message || 'unknown error'}`)
+    return json(res, 502, { error: error.message || '模型能力刷新失败' })
+  }
+}
+
 async function handleAsset(req, res, id) {
   if (!isSafeId(id)) return json(res, 404, { error: 'not found' })
   const filePath = path.join(uploadDir, id)
@@ -568,8 +604,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/uploads') return await handleUpload(req, res)
     if (req.method === 'POST' && url.pathname === '/api/uploads/cleanup') return await handleCleanup(req, res)
+    if (req.method === 'GET' && url.pathname === '/api/model-capabilities') return json(res, 200, modelCapabilityStore)
     if (req.method === 'GET' && url.pathname === '/api/upload-admin/tokens') return await handleTokenList(req, res)
     if (req.method === 'POST' && url.pathname === '/api/upload-admin/tokens') return await handleTokenCreate(req, res)
+    if (req.method === 'POST' && url.pathname === '/api/upload-admin/model-capabilities/refresh') return await handleModelCapabilityRefresh(req, res)
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/upload-admin/tokens/')) {
       return await handleTokenRevoke(req, res, decodeURIComponent(url.pathname.slice('/api/upload-admin/tokens/'.length)))
     }
@@ -588,5 +626,6 @@ const server = http.createServer(async (req, res) => {
 setInterval(() => cleanupExpired().catch(() => {}), CLEANUP_INTERVAL_MS).unref()
 setInterval(() => pruneAdminFailures(), 60_000).unref()
 await loadTokenStore()
+await loadModelCapabilities()
 await cleanupExpired()
 server.listen(PORT, HOST, () => console.log(`Temporary upload server listening on http://${HOST}:${PORT}`))

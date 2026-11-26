@@ -57,20 +57,20 @@ function usesVideoResourceApi(model: unknown) {
     || isMiniMaxH3VideoModel(model)
 }
 
-export function getVideoSubmitPath(model: string) {
+export function getVideoSubmitPath(model: string, useVideoResourceApi = false) {
   if (isVideoV2SpecialPriceModel(model)) return '/v1/videos/generations'
-  return usesVideoResourceApi(model) ? '/v1/videos' : '/v1/video/generations'
+  return usesVideoResourceApi(model) || useVideoResourceApi ? '/v1/videos' : '/v1/video/generations'
 }
 
-export function getVideoTaskPath(model: string, taskId: string) {
+export function getVideoTaskPath(model: string, taskId: string, useVideoResourceApi = false) {
   const encodedTaskId = encodeURIComponent(taskId)
-  return usesVideoResourceApi(model)
+  return usesVideoResourceApi(model) || useVideoResourceApi
     ? `/v1/videos/${encodedTaskId}`
     : `/v1/video/generations/${encodedTaskId}`
 }
 
-export function getVideoContentPath(model: string, taskId: string) {
-  if (!usesVideoResourceApi(model)) return ''
+export function getVideoContentPath(model: string, taskId: string, useVideoResourceApi = false) {
+  if (!usesVideoResourceApi(model) && !useVideoResourceApi) return ''
   return `/v1/videos/${encodeURIComponent(taskId)}/content`
 }
 
