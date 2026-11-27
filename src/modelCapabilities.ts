@@ -118,7 +118,7 @@ export function isCapabilityDurationAllowed(value: unknown, capability: ModelCap
   const duration = typeof value === 'number' ? value : typeof value === 'string' ? Number(value.trim()) : NaN
   if (!Number.isInteger(duration)) return false
   const allowedValues = getCapabilityDurationOptions(capability)
-  if (allowedValues && allowedValues.length > 1) return allowedValues.includes(duration)
+  if (allowedValues) return allowedValues.includes(duration)
   const bounds = getCapabilityDurationBounds(capability, fallback)
   return duration >= bounds.min && duration <= bounds.max
 }
@@ -144,8 +144,8 @@ export function getCapabilityMediaLimits(
   fallback: { images: number, videos: number, audios: number },
 ) {
   return {
-    images: getCapabilityMediaLimit(capability, 'images', fallback.images),
-    videos: getCapabilityMediaLimit(capability, 'videos', fallback.videos),
+    images: capabilityModeSupported(capability, 'image_reference') ? getCapabilityMediaLimit(capability, 'images', fallback.images) : 0,
+    videos: capabilityModeSupported(capability, 'video_reference') ? getCapabilityMediaLimit(capability, 'videos', fallback.videos) : 0,
     audios: getCapabilityMediaLimit(capability, 'audios', fallback.audios),
   }
 }

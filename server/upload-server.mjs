@@ -30,6 +30,7 @@ const modelCapabilitiesFile = path.resolve(process.env.MODEL_CAPABILITIES_FILE |
 const corsOrigin = String(process.env.UPLOAD_CORS_ORIGIN || '')
 let tokenStore = { tokens: [] }
 let modelCapabilityStore = { schema_version: null, refreshed_at: null, source: 'https://docs.kkone.vip/api/models', data: [] }
+let modelCapabilityRefreshPromise
 const adminFailuresByIp = new Map()
 
 const uploadPolicies = {
@@ -482,9 +483,15 @@ async function handleTokenRevoke(req, res, id) {
 async function handleModelCapabilityRefresh(req, res) {
   if (!requireAdmin(req, res)) return
   try {
-    const nextStore = await fetchModelCapabilities()
-    await saveModelCapabilities(nextStore)
-    modelCapabilityStore = nextStore
+    if (!modelCapabilityRefreshPromise) {
+      modelCapabilityRefreshPromise = (async () => {
+        const nextStore = await fetchModelCapabilities()
+        await saveModelCapabilities(nextStore)
+        modelCapabilityStore = nextStore
+        return nextStore
+      })().finally(() => { modelCapabilityRefreshPromise = undefined })
+    }
+    const nextStore = await modelCapabilityRefreshPromise
     return json(res, 200, {
       refreshed_at: nextStore.refreshed_at,
       schema_version: nextStore.schema_version,

@@ -322,6 +322,7 @@ const HISTORY_STORAGE_KEY = 'video-v1-studio:history'
 const HISTORY_COLLAPSED_STORAGE_KEY = 'video-v1-studio:history-collapsed'
 const UNCERTAIN_SUBMISSIONS_STORAGE_KEY = 'video-v1-studio:uncertain-submissions'
 const API_KEY_STORAGE = 'video-v1-studio:api-key'
+const MODEL_CAPABILITIES_REFRESH_KEY = 'video-v1-studio:model-capabilities-refreshed'
 const HISTORY_LIMIT = 20
 const HISTORY_PAGE_SIZE = 5
 const MAX_REFERENCE_IMAGES = 9
@@ -539,7 +540,7 @@ function UploadTokenAdmin() {
     const headers = new Headers(init.headers)
     headers.set('X-Upload-Admin-Password', uploadAdminPassword)
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-    const response = await fetch(path, { ...init, headers })
+    const response = await fetch(path, { ...init, headers, cache: 'no-store' })
     const payload = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(String(payload?.error || `HTTP ${response.status}`))
     return payload
@@ -560,7 +561,7 @@ function UploadTokenAdmin() {
       setAuthenticated(true)
       setUploadAdminNotice(`验证成功，已读取 ${tokens.length} 个 Token`)
       try {
-        const response = await fetch('/api/model-capabilities')
+        const response = await fetch('/api/model-capabilities', { cache: 'no-store' })
         const catalog = await response.json().catch(() => ({}))
         if (response.ok && Array.isArray(catalog.data)) setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
       } catch {
@@ -586,7 +587,12 @@ function UploadTokenAdmin() {
     try {
       const catalog = await uploadAdminRequest('/api/upload-admin/model-capabilities/refresh', { method: 'POST' })
       setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
-      setUploadAdminNotice(`模型能力已刷新，共更新 ${Number(catalog.count) || 0} 个模型`)
+      try {
+        window.localStorage.setItem(MODEL_CAPABILITIES_REFRESH_KEY, catalog.refreshed_at)
+      } catch {
+        // Generation pages also reload capabilities on focus and while visible.
+      }
+      setUploadAdminNotice(`模型能力已刷新，共同步 ${Number(catalog.count) || 0} 个模型，生成页会自动更新`)
     } catch (error: any) {
       setUploadAdminError(error?.message || '模型能力刷新失败，缓存未更改')
     } finally {
@@ -881,18 +887,10 @@ function VideoStudioApp() {
     : videoV2ModelSelected
       ? getVideoV2MediaLimitsForModel(form.model)
       : VIDEO_V2_MEDIA_LIMITS
-  const documentedMediaLimits = selectedCapability
-    ? getCapabilityMediaLimits(resolvedCapability, fallbackMediaLimits)
-    : fallbackMediaLimits
   const videoV2MediaLimits = miniMaxModelSelected
     ? { images: MINIMAX_H3_MAX_IMAGES, audios: MINIMAX_H3_MAX_AUDIOS, videos: MINIMAX_H3_MAX_VIDEOS }
     : selectedCapability
-      ? {
-          ...documentedMediaLimits,
-          images: capabilityModeSupported(resolvedCapability, 'image_reference') ? documentedMediaLimits.images : 0,
-          videos: capabilityModeSupported(resolvedCapability, 'video_reference') ? documentedMediaLimits.videos : 0,
-          audios: capabilityModeSupported(resolvedCapability, 'video_reference') ? documentedMediaLimits.audios : 0,
-        }
+      ? getCapabilityMediaLimits(resolvedCapability, fallbackMediaLimits)
       : fallbackMediaLimits
   const videoV2ImageSizeLimit = getVideoV2ImageSizeLimit(form.model)
   const getVideoV2MediaLimit = (kind: V2MediaKind) => (
@@ -1067,17 +1065,42 @@ function VideoStudioApp() {
   }, [apiKey])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void fetch('/api/model-capabilities', { signal: controller.signal })
-      .then(async (response) => {
+    let controller: AbortController | undefined
+    async function reloadCapabilities() {
+      controller?.abort()
+      const request = new AbortController()
+      controller = request
+      try {
+        const response = await fetch('/api/model-capabilities', { signal: request.signal, cache: 'no-store' })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const catalog = await response.json()
-        if (Array.isArray(catalog?.data)) setModelCapabilityCatalog(catalog as ModelCapabilityCatalog)
-      })
-      .catch((error) => {
+        if (!Array.isArray(catalog?.data)) throw new Error('模型能力缓存格式无效')
+        if (request.signal.aborted) return
+        setModelCapabilityCatalog((current) => current.refreshed_at === catalog.refreshed_at
+          ? current
+          : catalog as ModelCapabilityCatalog)
+      } catch (error: any) {
         if (error?.name !== 'AbortError') console.warn('读取模型能力缓存失败:', error)
-      })
-    return () => controller.abort()
+      }
+    }
+    const reloadWhenVisible = () => {
+      if (document.visibilityState === 'visible') void reloadCapabilities()
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === MODEL_CAPABILITIES_REFRESH_KEY) void reloadCapabilities()
+    }
+    void reloadCapabilities()
+    window.addEventListener('focus', reloadWhenVisible)
+    window.addEventListener('storage', onStorage)
+    document.addEventListener('visibilitychange', reloadWhenVisible)
+    const interval = window.setInterval(reloadWhenVisible, 60_000)
+    return () => {
+      controller?.abort()
+      window.clearInterval(interval)
+      window.removeEventListener('focus', reloadWhenVisible)
+      window.removeEventListener('storage', onStorage)
+      document.removeEventListener('visibilitychange', reloadWhenVisible)
+    }
   }, [])
 
   useEffect(() => {
@@ -1330,6 +1353,7 @@ function VideoStudioApp() {
   }
 
   const changeModel = useCallback((nextModel: string) => {
+    const nextCapability = findModelCapability(modelCapabilityCatalog, nextModel)
     if (isMiniMaxH3VideoModel(nextModel)) {
       setForm((current) => {
         const ratio = isValidMiniMaxH3AspectRatio(current.ratio)
@@ -1376,11 +1400,12 @@ function VideoStudioApp() {
       }))
       setImageInputMode('multiple')
       setImageSourceMode('upload')
-      setMessage(`${nextModel} 使用 video-v3 原协议：${getVideoV3DurationConstraintForModel(nextModel, 'legacy')}、${getVideoV3DefaultResolution(nextModel, 'legacy')}`)
+      setMessage(nextCapability
+        ? `${nextModel} 已读取最新文档能力，生成参数和素材限制会自动更新`
+        : `${nextModel} 使用 video-v3 原协议：${getVideoV3DurationConstraintForModel(nextModel, 'legacy')}、${getVideoV3DefaultResolution(nextModel, 'legacy')}`)
       return
     }
 
-    const nextCapability = findModelCapability(modelCapabilityCatalog, nextModel)
     if (isGenericCapabilityVideoModel(nextModel, nextCapability)) {
       const modelCapability = resolveModelCapability(nextCapability, 'text_to_video', nextCapability?.default_resolution)
       const bounds = getCapabilityDurationBounds(modelCapability, { min: 1, max: 30 })
@@ -1434,7 +1459,9 @@ function VideoStudioApp() {
         setImageSourceMode('upload')
         setImageInputMode('multiple')
         const nextMediaLimits = getVideoV2MediaLimitsForModel(nextModel)
-        setMessage(isVideoV2SpecialPriceModel(nextModel)
+        setMessage(nextCapability
+          ? `${nextModel} 已读取最新文档能力，生成参数和素材限制会自动更新`
+          : isVideoV2SpecialPriceModel(nextModel)
           ? `${nextModel} 使用 video-v2 请求参数：支持自定义 ${VIDEO_V2_MIN_DURATION}-${VIDEO_V2_MAX_DURATION} 秒，可上传 ${nextMediaLimits.images} 图、${nextMediaLimits.videos} 视频、${nextMediaLimits.audios} 音频作为参考素材`
           : `${nextModel} 使用 /v1/videos：支持自定义 ${VIDEO_V2_MIN_DURATION}-${VIDEO_V2_MAX_DURATION} 秒，可纯文本生成，也可上传 ${nextMediaLimits.images} 图、${nextMediaLimits.audios} 音频、${nextMediaLimits.videos} 视频作为参考素材`)
       }
@@ -2777,6 +2804,20 @@ function VideoStudioApp() {
     const referenceVideoUrls = useMiniMaxApi
       ? miniMaxVideos.map((item) => item.url)
       : videoV2Videos.map((item) => item.url)
+    if (resolvedSubmissionCapability) {
+      const references = [
+        { kind: 'images', count: referenceUrls.length, label: '张参考图' },
+        { kind: 'videos', count: referenceVideoUrls.length, label: '个参考视频' },
+        { kind: 'audios', count: referenceAudioUrls.length, label: '个参考音频' },
+      ] as const
+      for (const reference of references) {
+        const minimum = resolvedSubmissionCapability.reference_limits[reference.kind]?.min
+        if (Number.isInteger(minimum) && reference.count < Number(minimum)) {
+          setMessage(`${formSnapshot.model} 至少需要 ${minimum} ${reference.label}，请上传对应素材`)
+          return
+        }
+      }
+    }
     const resolvedMiniMaxWorkflowId = useMiniMaxApi
       ? inferMiniMaxH3WorkflowId({
           images: referenceUrls.length,
@@ -3535,6 +3576,8 @@ function VideoStudioApp() {
                 <div className="field-hint">
                   {miniMaxModelSelected
                     ? 'MiniMax-H3 会按 images、reference_videos、reference_audios 字段提交；可点击每个素材旁的 @ 按钮，把 @参考图、@参考视频 或 @参考音频写入 Prompt。'
+                    : selectedCapability
+                      ? `${form.model} 按最新文档能力校验，参考素材以 images、videos、audios 数组提交。Prompt 可使用 @Image1、@Video1、@Audio1 指定素材。`
                     : videoV3ModelSelected
                     ? `${form.model} 使用 video-v3 参数：${getVideoV3DurationConstraintForModel(form.model, 'legacy')}、${videoV2MediaLimits.images} 图、${videoV2MediaLimits.videos} 视频、${videoV2MediaLimits.audios} 音频，固定 ${getVideoV3DefaultResolution(form.model, 'legacy')}。`
                     : videoV2SpecialPriceModelSelected

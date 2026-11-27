@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { normalizeModelCapabilitiesResponse } from '../server/model-capabilities.mjs'
-import { buildCapabilityVideoSubmitPayload } from '../src/videoPayload.ts'
+import { fetchModelCapabilities, normalizeModelCapabilitiesResponse } from '../server/model-capabilities.mjs'
+import { buildCapabilityVideoSubmitPayload, buildVideoV2SubmitPayload } from '../src/videoPayload.ts'
 import {
   getCapabilityDurationOptions,
   getCapabilityMediaLimits,
@@ -89,4 +89,46 @@ test('builds the generic resource payload with the documented ratio field', () =
     model: 'new-video-model', prompt: 'test', duration: 5, ratio: '16:9', ratioField: 'aspect',
     images: [], videos: [], audios: [],
   }), /暂不支持自动提交/u)
+})
+
+test('requests fresh capability data from the documentation source', async () => {
+  const result = await fetchModelCapabilities(async (url, options) => {
+    assert.equal(url, 'https://docs.kkone.vip/api/models')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.headers['Cache-Control'], 'no-cache')
+    return new Response(JSON.stringify({ success: true, schema_version: '1.0', data: [model] }))
+  })
+  assert.equal(result.data[0].model_name, model.model_name)
+})
+
+test('accepts the refreshed V2 special-price duration range through its existing adapter', () => {
+  const capability = {
+    ...model,
+    model_name: 'video-v2-特价版',
+    duration: { min_seconds: 2, max_seconds: 15 },
+    supported_resolutions: ['720p'],
+  }
+  const payload = buildVideoV2SubmitPayload({
+    model: capability.model_name, prompt: 'test', duration: 2, aspectRatio: '16:9',
+    resolution: '720p', generateAudio: true, images: [], videos: [], audios: [], capability,
+  })
+  assert.equal(payload.duration, 2)
+})
+
+test('keeps audio references for image models that disable video references', () => {
+  const capability = {
+    ...model,
+    model_name: 'vidu-720',
+    reference_limits: { images: { min: 1, max: 10 }, videos: { max: 0 }, audios: { max: 3 } },
+    modes: { text_to_video: false, image_reference: true, video_reference: false },
+  }
+  assert.deepEqual(getCapabilityMediaLimits(capability, { images: 9, videos: 3, audios: 3 }), {
+    images: 10, videos: 0, audios: 3,
+  })
+})
+
+test('enforces a single allowed duration even when bounds permit other values', () => {
+  const capability = { ...model, duration: { min_seconds: 2, max_seconds: 30, allowed_values: [10] } }
+  assert.equal(isCapabilityDurationAllowed(5, capability, { min: 2, max: 30 }), false)
+  assert.equal(isCapabilityDurationAllowed(10, capability, { min: 2, max: 30 }), true)
 })

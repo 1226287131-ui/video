@@ -39,7 +39,8 @@ export function normalizeModelCapabilitiesResponse(payload, refreshedAt = new Da
 
 export async function fetchModelCapabilities(fetchImpl = fetch) {
   const response = await fetchImpl(MODEL_CAPABILITIES_SOURCE, {
-    headers: { Accept: 'application/json' },
+    headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+    cache: 'no-store',
     redirect: 'error',
     signal: AbortSignal.timeout(20_000),
   })
