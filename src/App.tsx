@@ -62,6 +62,7 @@ import {
 } from './taskWorkflow'
 import { buildCapabilityVideoSubmitPayload, buildMiniMaxH3SubmitPayload, buildVideoSubmitPayload, buildVideoV2SubmitPayload, buildVideoV3SubmitPayload } from './videoPayload'
 import { parseCreatedVideoTask } from './videoResponse'
+import { fetchVideoForDownload } from './videoDownload'
 import {
   createGrokVideoFormData,
   GROK_MULTI_REFERENCE_VIDEO_RESOLUTIONS,
@@ -1833,13 +1834,7 @@ function VideoStudioApp() {
         link.remove()
         return true
       }
-      const response = await fetch(downloadHref, {
-        headers: authenticatedContentPath && apiKey.trim()
-          ? { Authorization: `Bearer ${apiKey.trim()}` }
-          : undefined,
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
+      const blob = await fetchVideoForDownload(downloadHref, authenticatedContentPath ? apiKey.trim() : undefined)
       const objectUrl = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = objectUrl
@@ -1851,19 +1846,7 @@ function VideoStudioApp() {
       return true
     } catch (error) {
       console.warn('视频下载失败', error)
-      if (authenticatedContentPath) {
-        return false
-      } else {
-        const link = document.createElement('a')
-        link.href = downloadHref
-        link.download = filename
-        link.target = '_blank'
-        link.rel = 'noopener noreferrer'
-        document.body.appendChild(link)
-        link.click()
-        link.remove()
-        return true
-      }
+      return false
     }
   }
 
@@ -1873,7 +1856,7 @@ function VideoStudioApp() {
     setMessage('正在准备下载视频...')
     try {
       const started = await downloadTaskVideo(task)
-      setMessage(started ? '下载已开始' : '鉴权视频下载失败，请检查 API Key 或稍后重试')
+      setMessage(started ? '下载已开始' : '视频下载失败，请检查视频链接是否有效，或稍后重试')
     } finally {
       setDownloading(false)
     }
@@ -1917,8 +1900,8 @@ function VideoStudioApp() {
         setMessage(`正在准备批量下载 ${completed}/${selectedDownloadableHistory.length}...`)
         if (completed < selectedDownloadableHistory.length) await new Promise((resolve) => window.setTimeout(resolve, BATCH_DOWNLOAD_DELAY_MS))
       }
-      setMessage(failed.length > 0 ? `批量下载完成，${failed.length} 条鉴权视频失败，请单独重试` : `已开始下载 ${selectedDownloadableHistory.length} 个视频`)
-      setSelectedHistoryIds(new Set())
+      setMessage(failed.length > 0 ? `批量下载完成，${failed.length} 个视频下载失败，请检查链接后重试` : `已开始下载 ${selectedDownloadableHistory.length} 个视频`)
+      setSelectedHistoryIds(new Set(failed))
     } finally {
       setBatchDownloading(false)
     }

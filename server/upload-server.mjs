@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import Busboy from 'busboy'
 import { fetchModelCapabilities } from './model-capabilities.mjs'
+import { handleVideoDownload } from './download-proxy.mjs'
 
 const PORT = Number(process.env.UPLOAD_PORT || 8787)
 const HOST = process.env.UPLOAD_HOST || '127.0.0.1'
@@ -617,6 +618,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/upload-admin/model-capabilities/refresh') return await handleModelCapabilityRefresh(req, res)
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/upload-admin/tokens/')) {
       return await handleTokenRevoke(req, res, decodeURIComponent(url.pathname.slice('/api/upload-admin/tokens/'.length)))
+    }
+    if (req.method === 'GET' && url.pathname === '/api/video-proxy/download') {
+      return await handleVideoDownload(req, res, url.searchParams.get('url') || '')
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/video-proxy') {
       return await handleVideoProxy(req, res, url.searchParams.get('url') || '')
